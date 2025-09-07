@@ -1,0 +1,196 @@
+---
+title: "Science des données"
+author: "Moriba Haïdara"
+date: "2025-06-07"
+output: pdf_document
+---
+
+# Introduction
+
+```{r}
+# Installation des packages nécessaires
+list.of.packages <- c("ggplot2", "pROC", "randomForest","caret","rpart", "rpart.plot","vip", "rattle")
+new.packages <- list.of.packages[!(list.of.packages %in% installed.packages()[, "Package"])]
+if (length(new.packages)) install.packages(new.packages)
+
+# Chargement des packages
+lapply(list.of.packages, library, character.only = TRUE)
+
+# Chargement des données
+heartDisease <- read.csv("framingham.csv")
+heartDisease <- na.omit(heartDisease)
+
+# Séparation des données
+
+set.seed(123) # pour reproductibilité
+# index pour les classes 0 et 1 séparément
+index_0 <- which(heartDisease$TenYearCHD == 0)
+index_1 <- which(heartDisease$TenYearCHD == 1)
+
+train_index_0 <- sample(index_0, size = 0.8 * length(index_0))
+train_index_1 <- sample(index_1, size = 0.8 * length(index_1))
+
+train_index <- c(train_index_0, train_index_1)
+
+data.train <- heartDisease[train_index, ]
+data.test <- heartDisease[-train_index, ]
+```
+
+# 1. Modélisation du risque de maladie coronarienne sur 10 ans par régression logistique
+
+## a) Choix du modèle
+
+Nous avons choisi le modèle de régression logistique car la variable réponse (`TenYearCHD`) est binaire. Ce type de régression est donc adapté. De plus, ce modèle est plus explicable et interprétable qu'un modèle de type **Random Forest**, par exemple.
+
+b-)
+
+```{r}
+# Modèle complet
+model_logit_complet <- glm(formula = TenYearCHD ~ ., family = binomial, data = data.train)
+summary(model_logit_complet)
+```
+
+On remarque que plusieurs variables n'ont pas de **p-valeurs significatives** (i.e., p-value \> 0.05), ce qui signifie qu'elles n'ont probablement pas d'effet significatif sur la variable cible.
+
+## c) Sélection de variables par la méthode `stepAIC`
+
+Certaines variables semblent inutiles dans le modèle. Pour affiner le modèle, nous utilisons la méthode **STEP-AIC**, qui minimise le critère d'information d'Akaike (AIC). Cette méthode permet un bon compromis entre la qualité du modèle (vraisemblance) et sa complexité (nombre de paramètres).
+
+```{r}
+model_step_aic <- step(model_logit_complet, direction = "backward")
+summary(model_step_aic)
+```
+
+Le modèle obtenu conserve uniquement les variables significatives.
+
+## d) Interprétation
+
+Grâce à la méthode `stepAIC`, nous avons sélectionné uniquement les variables significatives. Nous pouvons donc interpréter leur impact sur le risque de maladie coronarienne :
+
+Les variables sélectionnées sont :
+
+-   Le sexe
+-   L'âge
+-   Le nombre de cigarettes par jour
+-   Le statut d'hypertension
+-   Le taux de cholestérol total
+-   La pression artérielle systolique
+-   Le taux de glucose
+
+## e) Évaluation des performances des modèles
+
+```{r}
+# Prédiction avec le modèle complet
+predict_model_complet <- predict(model_logit_complet, newdata = data.test, type = "response")
+predict_model_complet_class <- ifelse(predict_model_complet >= 0.5, 1, 0)
+y_test <- data.test$TenYearCHD
+erreur_model_complet <- mean(abs(y_test - predict_model_complet_class))
+
+# Prédiction avec le modèle réduit (AIC)
+predict_model_AIC <- predict(model_step_aic, newdata = data.test, type = "response")
+predict_model_AIC_class <- ifelse(predict_model_AIC >= 0.5, 1, 0)
+erreur_model_AIC <- mean(abs(y_test - predict_model_AIC_class))
+
+# Affichage des erreurs
+cat("Erreur du modèle AIC (en %):", round(erreur_model_AIC * 100, 2), "\n")
+cat("Erreur du modèle complet (en %):", round(erreur_model_complet * 100, 2), "\n")
+```
+
+Les deux modèles présentent des taux d'erreur assez similaires avec un avantage pour le modèle complet. Dans une optique de prédiction, le modèle complet est préférable.
+
+## 2.2 Arbres de décision
+
+a\. Voici **un plan complet en R** pour construire **trois arbres de décision de complexité croissante**, mesurer leurs performances (sensibilité, spécificité, F1-score, AUC) et les comparer.
+
+## **Étape 1 -- Construire les 3 arbres de complexité croissante**
+
+### Arbre 1 : Très simple (maxdepth = 2)
+
+```{r}
+tree1 <- rpart(TenYearCHD ~ ., data = data.train,
+               method = "class",
+               control = rpart.control(maxdepth = 2))
+```
+
+### Arbre 2 : Complexité moyenne (maxdepth = 3)
+
+```{r}
+tree2 <- rpart(TenYearCHD ~ ., data = data.train,
+               method = "class",
+               control = rpart.control(maxdepth = 3))
+```
+
+### Arbre 3 : Complexité plus élevée (aucune restriction = max auto)
+
+```{r}
+tree3 <- rpart(TenYearCHD ~ ., data = data.train,
+               method = "class",
+               control = rpart.control(maxdepth = 4))
+```
+
+## **Étape 2 -- Fonction d'évaluation des performances**
+
+```{r}
+eval_model <- function(model, data, label = "Model") {
+  pred_proba <- predict(model, newdata = data, type = "prob")[, 2]
+  pred_class <- ifelse(pred_proba >= 0.5, 1, 0)
+  y_true <- data$TenYearCHD
+  
+  cm <- confusionMatrix(factor(pred_class), factor(y_true), positive = "1")
+  auc_val <- roc(y_true, pred_proba)$auc
+  
+  sensitivity <- cm$byClass["Sensitivity"]
+  specificity <- cm$byClass["Specificity"]
+  f1 <- cm$byClass["F1"]
+  
+  data.frame(
+    Model = label,
+    Sensitivity = round(sensitivity, 3),
+    Specificity = round(specificity, 3),
+    F1_Score = round(f1, 3),
+    AUC = round(auc_val, 3)
+  )
+}
+```
+
+## **Étape 3 -- Comparer les 3 modèles**
+
+```{r}
+library(dplyr)
+#help(bind_rows) #pour consulter la documentation des fontions 
+#?bind_rows
+
+results <- bind_rows(
+  eval_model(tree1, data.test, "Arbre simple (depth=2)"),
+  eval_model(tree2, data.test, "Arbre moyen (depth=3)"),
+  eval_model(tree3, data.test, "Arbre complet (depth=4)")
+)
+
+print(results)
+```
+
+```{r}
+# Fonction d'affichage de la courbe ROC
+plot_roc <- function(model, data, label) {
+  prob <- predict(model, newdata = data, type = "prob")[, 2]
+  y_true <- data$TenYearCHD
+  roc_obj <- roc(y_true, prob)
+  
+  plot(roc_obj, col = "#1F77B4", lwd = 2, main = paste("Courbe ROC -", label))
+  auc_val <- auc(roc_obj)
+  legend("bottomright", legend = paste("AUC =", round(auc_val, 3)), col = "#1F77B4", lwd = 2)
+}
+
+# Afficher chaque courbe ROC
+plot_roc(tree1, data.test, "Arbre simple (depth=2)")
+plot_roc(tree2, data.test, "Arbre moyen (depth=3)")
+plot_roc(tree3, data.test, "Arbre complet (depth=4)")
+```
+
+## (Optionnel) Visualiser les arbres
+
+```{r}
+rpart.plot(tree1, main = "Arbre 1 - Simple")
+rpart.plot(tree2, main = "Arbre 2 - Moyen")
+rpart.plot(tree3, main = "Arbre 3 - Complet")
+```
